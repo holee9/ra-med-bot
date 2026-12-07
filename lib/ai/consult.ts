@@ -304,7 +304,12 @@ export async function* consult(
     const result = await streamText({
       model: getLlmModel(),
       system: systemMessages.map((m) => m.text).join('\n\n'),
-      prompt: rewrittenQuery,
+      // 이슈 #554: prompt the model with the ORIGINAL question — rewrittenQuery
+      // is a retrieval aid (acronym expansion for corpus recall), and feeding
+      // it to the LLM mutated "EU MDR CER 갱신 주기" into "EU MDR medical device
+      // reporting CER 갱신 주기", which the model read as an adverse-event-
+      // reporting question and answered with the no-source refusal.
+      prompt: input.question,
       maxTokens: 2048,
       abortSignal: signal,
     });

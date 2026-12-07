@@ -55,6 +55,12 @@ describe('rewriteQuery', () => {
     expect(result).toContain('medical device reporting');
   });
 
+  it('treats "EU MDR" as the European regulation, not adverse-event reporting (이슈 #554)', () => {
+    const result = rewriteQuery('EU MDR CER 갱신 주기', 'ko', 'regulation-lookup');
+    expect(result).toContain('european union medical device regulation');
+    expect(result).not.toContain('medical device reporting');
+  });
+
   it('appends Korean-English mixed keywords for ko locale', () => {
     const result = rewriteQuery('의료기기 등급 분류', 'ko', 'regulation-lookup');
     expect(result).toContain('device classification');

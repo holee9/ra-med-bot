@@ -165,13 +165,17 @@ describe('LlmWikiRetriever (llm-wiki 지식 계층)', () => {
     expect(top.content).toContain('documentation requirements detail section');
   });
 
-  it('falls back to entry path as 출처 포인터 for source-type entries without frontmatter', async () => {
+  it('excludes index-only source-type entries even when their body would exist (이슈 #554)', async () => {
+    // Production evidence (2026-11-19): wiki/sources/ bodies are NOT published
+    // to the repo (0 files across the full git tree). Ranking source-type
+    // entries only produced top-3 fetch 404s that silently zeroed the corpus —
+    // so source-type entries are index-only and excluded from retrieval.
     const entry = { ...ENTRY_DHF, type: 'source' };
     const urls = catalogFixtures();
     urls['/raw/wiki/indexes/agent/concept-001.jsonl'] = `${JSON.stringify(entry)}\n`;
     globalThis.fetch = giteaRouter(urls);
     const res = await (await freshRetriever()).retrieve('design history file', { orgId: ORG });
-    expect(res[0]?.metadata.sourcePath).toBe(entry.path);
+    expect(res.find((r) => r.metadata.wikiPath === entry.path)).toBeUndefined();
   });
 
   it('keeps scoring below threshold out (irrelevant query)', async () => {
@@ -220,7 +224,10 @@ describe('LlmWikiRetriever (llm-wiki 지식 계층)', () => {
     });
     const urls = catalogFixtures();
     urls['/contents/wiki/concepts/vector-hit.md?'] = {
-      content: b64('---\ntype: concept\n---\n\n# Vector\n\nsemantic body about vector search'),
+      // Body must clear the minimum-substance guard (이슈 #554) — 80+ chars of prose.
+      content: b64(
+        '---\ntype: concept\n---\n\n# Vector\n\nsemantic body about vector search over the llm-wiki catalog snapshot with cosine similarity ranking',
+      ),
       encoding: 'base64',
     };
     globalThis.fetch = giteaRouter(urls);
@@ -240,6 +247,56 @@ describe('LlmWikiRetriever (llm-wiki 지식 계층)', () => {
     });
     expect(res.length).toBeGreaterThan(0);
     expect(res[0]?.metadata.wikiPath).toBe(ENTRY_510K.path);
+  });
+
+  it('skips entries whose body is only evidence pointers (이슈 #554)', async () => {
+    // Production shape: wiki pages publish frontmatter + "… Evidence" sections
+    // that list NAS file paths — provenance index, not citable content. Such
+    // entries must not occupy prompt slots.
+    const urls = catalogFixtures();
+    urls[`/contents/${ENTRY_510K.path}?`] = {
+      content: b64(
+        `---\ntype: concept\ntitle: "FDA 510(k)"\nsources: [RA/some.pdf]\n---\n\n# FDA 510(k)\n\n<!-- P0-STAGING-PUBLISH:p0:BEGIN -->\n## P0 Entity Evidence\n\n- **FDA 510(k)** from \`RA/05_해외 등록 서류/some-doc.pdf\`: premarket notification requirements\n<!-- P0-STAGING-PUBLISH:p0:END -->\n`,
+      ),
+      encoding: 'base64',
+    };
+    globalThis.fetch = giteaRouter(urls);
+    const res = await (await freshRetriever()).retrieve('510k submission requirements', {
+      orgId: ORG,
+    });
+    expect(res.find((r) => r.metadata.wikiPath === ENTRY_510K.path)).toBeUndefined();
+  });
+
+  it('tops up from B-plan when vector-ranked bodies 404 (이슈 #554)', async () => {
+    // Regression shape observed live: the vector index surfaces a stale/
+    // unpublished path whose body fetch 404s. Pre-fix code dropped the hit
+    // silently and returned []; the candidate loop must continue into the
+    // B-plan tier and still return retrievable results.
+    mockEmbed.mockResolvedValue({ embedding: [0.1, 0.2] });
+    mockDbExecute.mockResolvedValue({
+      rows: [
+        {
+          path: 'wiki/concepts/gone-stale-entry.md',
+          type: 'concept',
+          title: 'Stale Vector Hit',
+          summary: 'body never published',
+          tags: null,
+          aliases: null,
+          updated: '2026-10-31',
+          sim: 0.62,
+        },
+      ],
+    });
+    // No fixture for the stale path → giteaRouter 404s the body fetch.
+    globalThis.fetch = giteaRouter(catalogFixtures());
+    const res = await (await freshRetriever()).retrieve('510k submission requirements', {
+      orgId: ORG,
+    });
+    expect(res.length).toBeGreaterThan(0);
+    expect(res[0]?.metadata.wikiPath).toBe(ENTRY_510K.path);
+    expect(
+      res.find((r) => r.metadata.wikiPath === 'wiki/concepts/gone-stale-entry.md'),
+    ).toBeUndefined();
   });
 
   it('treats majority-unreachable shards as a broken index', async () => {
