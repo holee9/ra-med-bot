@@ -13,7 +13,8 @@ on:
 jobs:
   e2e-smoke:
     name: E2E Smoke (DB-free)
-    runs-on: ubuntu-latest
+    # ubuntu-latest → 26.04 이관 시 Pin Playwright가 chromium 미지원 (2026-12-09, #557)
+    runs-on: ubuntu-24.04
 
     env:
       CI: 'true'
@@ -62,7 +63,8 @@ jobs:
   # To enable: remove `if: false`, add e2e-full to branch protection required checks.
   e2e-full:
     name: E2E Full Suite
-    runs-on: ubuntu-latest
+    # ubuntu-latest → 26.04 이관 시 Pin Playwright가 chromium 미지원 (2026-12-09, #557)
+    runs-on: ubuntu-24.04
     if: false
 
     services:

@@ -65,6 +65,13 @@ export function rewriteQuery(
   let rewritten = question;
   const addedTerms: string[] = [];
 
+  // "EU MDR" names the European regulation, NOT adverse-event reporting.
+  // Normalize the bigram to EUMDR before the acronym loop so it expands via
+  // the EUMDR entry instead of the standalone MDR entry ("medical device
+  // reporting") — which dragged 21 CFR 803 reporting chunks into EU regulatory
+  // queries and misled the answer (이슈 #554 실측 2026-11-23).
+  rewritten = rewritten.replace(/\bEU\s+MDR\b/gi, 'EUMDR');
+
   // Expand all known acronyms found in the question.
   // We use a custom boundary that only requires a word-boundary on the side
   // where the acronym starts/ends with a word character. This handles tokens
@@ -76,7 +83,9 @@ export function rewriteQuery(
     const endsWithWord = /\w$/.test(acronym);
     const pattern = `${startsWithWord ? '\\b' : '(?:^|\\W)'}${escaped}${endsWithWord ? '\\b' : '(?=$|\\W)'}`;
     const regex = new RegExp(pattern, 'gi');
-    if (regex.test(question)) {
+    // Test against the CURRENT rewritten text (not the original question) so
+    // normalizations applied above (EU MDR → EUMDR) can still expand.
+    if (regex.test(rewritten)) {
       // Replace only if the expanded form is not already present.
       const expandedBody = expansion.replace(new RegExp(`^${escaped} `, 'i'), '');
       if (!rewritten.toLowerCase().includes(expandedBody.toLowerCase())) {

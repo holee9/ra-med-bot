@@ -2,8 +2,9 @@
 // @MX:REASON Entry point called by /api/ra/consult after prose completion.
 // fan_in >= 3: route handler, tests, future scheduled tasks.
 // @MX:WARN Complex async generator with multiple LLM calls and Zod parsing.
-// @MX:REASON Each block type requires classifier + generator call pair.
-// Abort signal must propagate to prevent orphaned Haiku calls.
+// @MX:REASON One combined selector call + parallel generators (이슈 #554);
+// per-block failures log-and-skip. Abort signal must propagate to prevent
+// orphaned LLM calls.
 // @MX:SPEC SPEC-REGULA-STRUCTURED-001 (REQ-STRUCT-001~010)
 
 import { generateText } from 'ai';
@@ -17,12 +18,9 @@ import type {
 } from '../../types/streaming';
 import { getLlmFastModel } from './llm-provider';
 import {
-  buildChecklistClassifier,
   buildChecklistGenerator,
-  buildComparisonClassifier,
   buildComparisonGenerator,
   buildRelatedGenerator,
-  buildTimelineClassifier,
   buildTimelineGenerator,
 } from './structured-prompts';
 import {
@@ -92,16 +90,43 @@ async function callFast(
   return response.text ?? '';
 }
 
-// ---------------------------------------------------------------------------
-// Internal helper: call classifier, return true if the model says 'yes'.
-// ---------------------------------------------------------------------------
-async function classify(
+// Which optional blocks the combined selector call turned on. `related` is
+// always generated (REQ-STRUCT-005) so it is not part of the classification.
+export interface BlockSelection {
+  checklist: boolean;
+  comparison: boolean;
+  timeline: boolean;
+}
+
+/**
+ * ONE combined classifier call deciding all three optional blocks (이슈 #554).
+ * Replaces three sequential yes/no calls — on the gpt-oss fast role each of
+ * those cost 10-20s, dominating the post-answer latency budget. Any parse
+ * ambiguity resolves to "no block" (same safe default as the old per-block
+ * `/^\s*yes\s*$/` strictness).
+ */
+async function classifyBlocks(
   model: LanguageModel,
-  prompt: string,
+  input: { question: string; prose: string },
   signal: AbortSignal | undefined,
-): Promise<boolean> {
-  const text = await callFast(model, prompt, signal);
-  return /^\s*yes\s*$/i.test(text.trim());
+): Promise<BlockSelection> {
+  const none: BlockSelection = { checklist: false, comparison: false, timeline: false };
+  const prompt = `다음 의료기기 규제 질문과 답변을 읽고, 아래 3종 중 답변에 추가하면 유용한 것을 모두 골라라.
+- checklist: 실무자가 따라야 할 단계별 확인 항목 체크리스트
+- comparison: 두 규제·대상·절차의 비교표
+- timeline: 절차·일정·주기의 타임라인
+
+질문: ${input.question}
+
+답변 요약: ${input.prose.slice(0, 500)}
+
+유용한 것이 없으면 none, 있으면 쉼표로 나열하라 (예: checklist, timeline). 다른 설명은 금지.`;
+  const text = (await callFast(model, prompt, signal)).toLowerCase();
+  return {
+    checklist: text.includes('checklist'),
+    comparison: text.includes('comparison'),
+    timeline: text.includes('timeline'),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -195,11 +220,20 @@ async function generate<T>(
 // ---------------------------------------------------------------------------
 // generateStructuredBlocks — main exported async generator (REQ-STRUCT-001)
 // Yields BlockEvents in fixed order: checklist? → comparison? → timeline? → related
+//
+// 이슈 #554 latency restructure: previously each optional block ran its own
+// yes/no classifier call, then all generators ran sequentially — up to 8
+// serial fast-role LLM calls (~115s measured on gpt-oss:120b). Now ONE
+// combined selector call decides the three optional blocks, and the selected
+// generators (+ always-on related) run in PARALLEL; results are yielded in
+// the fixed contract order. Per-block failures still log-and-skip.
 // ---------------------------------------------------------------------------
 export async function* generateStructuredBlocks(
   input: StructuredInput,
   signal?: AbortSignal,
 ): AsyncGenerator<BlockEvent> {
+  if (signal?.aborted) return;
+
   const model = getLlmFastModel();
   const promptInput = {
     question: input.question,
@@ -208,102 +242,101 @@ export async function* generateStructuredBlocks(
     locale: input.locale,
   };
 
-  // --- checklist (classifier first) ---
-  if (!signal?.aborted) {
-    try {
-      const shouldEmit = await classify(model, buildChecklistClassifier(promptInput), signal);
+  // --- one combined classifier call for all three optional blocks ---
+  let selection: BlockSelection = { checklist: false, comparison: false, timeline: false };
+  try {
+    selection = await classifyBlocks(model, promptInput, signal);
+  } catch (err) {
+    if (signal?.aborted) return;
+    // Selector failure skips the optional blocks — `related` still generates.
+    logger.error('[structured-blocks] block selector error:', err);
+  }
+  if (signal?.aborted) return;
 
-      if (shouldEmit && !signal?.aborted) {
+  // --- generate selected blocks + related in parallel (fixed array order
+  // keeps the mock-call sequence deterministic for tests) ---
+  const jobs: Array<{ type: string; run: () => Promise<BlockEvent | null> }> = [];
+  if (selection.checklist) {
+    jobs.push({
+      type: 'checklist',
+      run: async () => {
         const block = await generate(
           model,
           buildChecklistGenerator(promptInput),
           ChecklistBlockSchema,
           signal,
         );
-
-        if (block && !signal?.aborted) {
-          yield { type: 'checklist', items: block.items } satisfies ChecklistEvent;
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) return;
-      logger.error('[structured-blocks] checklist error:', err);
-    }
+        return block ? ({ type: 'checklist', items: block.items } satisfies ChecklistEvent) : null;
+      },
+    });
   }
-
-  // --- comparison (classifier first) ---
-  if (!signal?.aborted) {
-    try {
-      const shouldEmit = await classify(model, buildComparisonClassifier(promptInput), signal);
-
-      if (shouldEmit && !signal?.aborted) {
+  if (selection.comparison) {
+    jobs.push({
+      type: 'comparison',
+      run: async () => {
         const block = await generate(
           model,
           buildComparisonGenerator(promptInput),
           ComparisonBlockSchema,
           signal,
         );
-
-        if (block && !signal?.aborted) {
-          yield {
-            type: 'comparison',
-            title: block.title,
-            cols: block.cols,
-            rows: block.rows,
-          } satisfies ComparisonEvent;
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) return;
-      logger.error('[structured-blocks] comparison error:', err);
-    }
+        return block
+          ? ({
+              type: 'comparison',
+              title: block.title,
+              cols: block.cols,
+              rows: block.rows,
+            } satisfies ComparisonEvent)
+          : null;
+      },
+    });
   }
-
-  // --- timeline (classifier first) ---
-  if (!signal?.aborted) {
-    try {
-      const shouldEmit = await classify(model, buildTimelineClassifier(promptInput), signal);
-
-      if (shouldEmit && !signal?.aborted) {
+  if (selection.timeline) {
+    jobs.push({
+      type: 'timeline',
+      run: async () => {
         const block = await generate(
           model,
           buildTimelineGenerator(promptInput),
           TimelineBlockSchema,
           signal,
         );
-
-        if (block && !signal?.aborted) {
-          yield { type: 'timeline', items: block.items } satisfies TimelineEvent;
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) return;
-      logger.error('[structured-blocks] timeline error:', err);
-    }
+        return block ? ({ type: 'timeline', items: block.items } satisfies TimelineEvent) : null;
+      },
+    });
   }
-
-  // --- related — always generated, no classifier (REQ-STRUCT-005, REQ-STRUCT-008) ---
-  if (!signal?.aborted) {
-    try {
+  // related — always generated, no classifier (REQ-STRUCT-005, REQ-STRUCT-008)
+  jobs.push({
+    type: 'related',
+    run: async () => {
       let block = await generate(
         model,
         buildRelatedGenerator(promptInput),
         RelatedBlockSchema,
         signal,
       );
-
       // Retry once if fewer than 3 items (REQ-STRUCT-008)
       if (block === null && !signal?.aborted) {
         const retryPrompt = `${buildRelatedGenerator(promptInput)}\n\n반드시 3~5개를 생성하라.`;
         block = await generate(model, retryPrompt, RelatedBlockSchema, signal);
       }
+      return block ? ({ type: 'related', items: block.items } satisfies RelatedEvent) : null;
+    },
+  });
 
-      if (block && !signal?.aborted) {
-        yield { type: 'related', items: block.items } satisfies RelatedEvent;
+  const settled = await Promise.all(
+    jobs.map(async ({ type, run }) => {
+      try {
+        return await run();
+      } catch (err) {
+        logger.error(`[structured-blocks] ${type} error:`, err);
+        return null;
       }
-    } catch (err) {
-      if (signal?.aborted) return;
-      logger.error('[structured-blocks] related error:', err);
-    }
+    }),
+  );
+
+  if (signal?.aborted) return;
+  for (const ev of settled) {
+    if (ev) yield ev;
   }
 }

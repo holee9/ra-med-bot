@@ -2,8 +2,14 @@
 // @MX:SPEC SPEC-REGULA-STRUCTURED-001 (REQ-STRUCT-001..010, Issue #402)
 // @MX:REASON REQ-STRUCT-001..010 gate: generateStructuredBlocks async generator
 //   yields checklist/comparison/timeline/related events in fixed order.
-//   Classifiers decide emit/skip; generators produce JSON parsed via Zod.
-//   ai.generateText + getLlmFastModel mocked — no real LLM calls.
+//   이슈 #554 계약: ONE combined selector call decides the three optional
+//   blocks, then the selected generators (+ always-on related) run in parallel
+//   (fixed jobs-array order keeps the mock queue deterministic) and results
+//   yield in the fixed contract order. ai.generateText + getLlmFastModel
+//   mocked — no real LLM calls.
+// Mock queue convention: [selectorAnswer, checklistGen?, comparisonGen?,
+// timelineGen?, relatedGen(, relatedRetry?)] — unmocked calls return
+// undefined and the per-block catch logs-and-skips, so short queues are safe.
 
 import type { BlockEvent } from '@/lib/ai/structured-blocks';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -78,12 +84,12 @@ describe('OrderViolationError (REQ-STRUCT-003)', () => {
 // generateStructuredBlocks — checklist branch
 // ---------------------------------------------------------------------------
 describe('generateStructuredBlocks — checklist (REQ-STRUCT-001)', () => {
-  it('yields checklist event when classifier says yes and generator returns valid JSON', async () => {
+  it('yields checklist event when selector enables it and generator returns valid JSON', async () => {
     const checklistJson = JSON.stringify({
       type: 'checklist',
       items: [{ id: 'c1', title: '기술문서 준비', completed: false }],
     });
-    setResponses(['yes', checklistJson]);
+    setResponses(['checklist', checklistJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     const checklist = findByType(events, 'checklist');
@@ -92,15 +98,15 @@ describe('generateStructuredBlocks — checklist (REQ-STRUCT-001)', () => {
     expect(checklist?.type === 'checklist' && checklist.items[0]?.title).toBe('기술문서 준비');
   });
 
-  it('skips checklist when classifier says no', async () => {
-    setResponses(['no', 'no', 'no', '{}', '{}']);
+  it('skips checklist when selector says none', async () => {
+    setResponses(['none']);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'checklist')).toBeUndefined();
   });
 
   it('skips checklist when generator returns invalid JSON (REQ-STRUCT-006)', async () => {
-    setResponses(['yes', 'not valid json', 'no', 'no', '{}', '{}']);
+    setResponses(['checklist', 'not valid json']);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'checklist')).toBeUndefined();
@@ -111,7 +117,7 @@ describe('generateStructuredBlocks — checklist (REQ-STRUCT-001)', () => {
   });
 
   it('skips checklist when generator returns valid JSON that fails Zod (REQ-STRUCT-006)', async () => {
-    setResponses(['yes', JSON.stringify({ type: 'checklist' }), 'no', 'no', '{}', '{}']);
+    setResponses(['checklist', JSON.stringify({ type: 'checklist' })]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'checklist')).toBeUndefined();
@@ -120,7 +126,7 @@ describe('generateStructuredBlocks — checklist (REQ-STRUCT-001)', () => {
   it('strips markdown code fences from generator response', async () => {
     const fenced =
       '```json\n{"type":"checklist","items":[{"id":"c1","title":"x","completed":true}]}\n```';
-    setResponses(['yes', fenced, 'no', 'no', '{}', '{}']);
+    setResponses(['checklist', fenced]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'checklist')).toBeDefined();
@@ -131,14 +137,14 @@ describe('generateStructuredBlocks — checklist (REQ-STRUCT-001)', () => {
 // generateStructuredBlocks — comparison branch
 // ---------------------------------------------------------------------------
 describe('generateStructuredBlocks — comparison (REQ-STRUCT-002)', () => {
-  it('yields comparison event when classifier says yes and generator returns valid JSON', async () => {
+  it('yields comparison event when selector enables it and generator returns valid JSON', async () => {
     const cmpJson = JSON.stringify({
       type: 'comparison',
       title: 'EU vs FDA',
       cols: ['기준', 'EU', 'FDA'],
       rows: [['문서화', 'Annex II', '21 CFR 820']],
     });
-    setResponses(['no', 'yes', cmpJson, 'no', '{}', '{}']);
+    setResponses(['comparison', cmpJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     const cmp = findByType(events, 'comparison');
@@ -147,8 +153,8 @@ describe('generateStructuredBlocks — comparison (REQ-STRUCT-002)', () => {
     expect(cmp?.type === 'comparison' && cmp.cols).toHaveLength(3);
   });
 
-  it('skips comparison when classifier says no', async () => {
-    setResponses(['no', 'no', 'no', '{}', '{}']);
+  it('skips comparison when selector says none', async () => {
+    setResponses(['none']);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'comparison')).toBeUndefined();
@@ -159,12 +165,12 @@ describe('generateStructuredBlocks — comparison (REQ-STRUCT-002)', () => {
 // generateStructuredBlocks — timeline branch
 // ---------------------------------------------------------------------------
 describe('generateStructuredBlocks — timeline (REQ-STRUCT-004)', () => {
-  it('yields timeline event when classifier says yes and generator returns valid JSON', async () => {
+  it('yields timeline event when selector enables it and generator returns valid JSON', async () => {
     const tlJson = JSON.stringify({
       type: 'timeline',
       items: [{ date: '2027-05-26', title: 'MDR 적용', description: 'MDR 전면 적용' }],
     });
-    setResponses(['no', 'no', 'yes', tlJson, '{}', '{}']);
+    setResponses(['timeline', tlJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     const tl = findByType(events, 'timeline');
@@ -177,7 +183,7 @@ describe('generateStructuredBlocks — timeline (REQ-STRUCT-004)', () => {
       type: 'timeline',
       items: [{ date: 'not-a-date', title: 'x', description: 'y' }],
     });
-    setResponses(['no', 'no', 'yes', badDateJson, '{}', '{}']);
+    setResponses(['timeline', badDateJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'timeline')).toBeUndefined();
@@ -193,7 +199,7 @@ describe('generateStructuredBlocks — related (REQ-STRUCT-005, REQ-STRUCT-008)'
       type: 'related',
       items: ['질문1', '질문2', '질문3'],
     });
-    setResponses(['no', 'no', 'no', relJson]);
+    setResponses(['none', relJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     const rel = findByType(events, 'related');
@@ -203,9 +209,7 @@ describe('generateStructuredBlocks — related (REQ-STRUCT-005, REQ-STRUCT-008)'
 
   it('retries once when first related generation returns null (REQ-STRUCT-008)', async () => {
     setResponses([
-      'no',
-      'no',
-      'no',
+      'none',
       'invalid',
       JSON.stringify({ type: 'related', items: ['q1', 'q2', 'q3'] }),
     ]);
@@ -217,7 +221,7 @@ describe('generateStructuredBlocks — related (REQ-STRUCT-005, REQ-STRUCT-008)'
   });
 
   it('does not yield related when both first and retry fail', async () => {
-    setResponses(['no', 'no', 'no', 'invalid', 'also-invalid']);
+    setResponses(['none', 'invalid', 'also-invalid']);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'related')).toBeUndefined();
@@ -244,11 +248,23 @@ describe('generateStructuredBlocks — event ordering', () => {
       items: [{ date: '2027-01-01', title: 'x', description: 'y' }],
     });
     const relJson = JSON.stringify({ type: 'related', items: ['q1', 'q2', 'q3'] });
-    setResponses(['yes', checklistJson, 'yes', cmpJson, 'yes', tlJson, relJson]);
+    // One selector call enables all three optional blocks; generators then run
+    // in parallel with the fixed jobs order (checklist, comparison, timeline,
+    // related) so the mock queue maps 1:1 onto the generator calls.
+    setResponses(['checklist, comparison, timeline', checklistJson, cmpJson, tlJson, relJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     const types = events.map((e) => e.type);
     expect(types).toEqual(['checklist', 'comparison', 'timeline', 'related']);
+  });
+
+  it('makes exactly one classifier call regardless of selected blocks (이슈 #554)', async () => {
+    const relJson = JSON.stringify({ type: 'related', items: ['q1', 'q2', 'q3'] });
+    setResponses(['none', relJson]);
+    const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
+    await collectEvents(generateStructuredBlocks(baseInput));
+    // Selector (call 0) + related generator (call 1) — no per-block classifiers.
+    expect(generateTextMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -265,51 +281,60 @@ describe('generateStructuredBlocks — abort signal', () => {
     expect(generateTextMock).not.toHaveBeenCalled();
   });
 
-  it('stops emitting after signal aborts mid-stream', async () => {
+  it('yields nothing when signal aborts during the selector call', async () => {
+    const controller = new AbortController();
+    generateTextMock.mockImplementationOnce(async () => {
+      controller.abort();
+      return { text: 'checklist, comparison, timeline' };
+    });
+    const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
+    const events = await collectEvents(generateStructuredBlocks(baseInput, controller.signal));
+    expect(events).toHaveLength(0);
+  });
+
+  it('yields nothing when signal aborts after generation completes', async () => {
     const checklistJson = JSON.stringify({
       type: 'checklist',
       items: [{ id: 'c1', title: 'x', completed: false }],
     });
     const controller = new AbortController();
-    setResponses(['yes', checklistJson]);
-    // comparison classifier call aborts the signal.
     generateTextMock.mockImplementationOnce(async () => {
       controller.abort();
-      return { text: 'yes' };
+      return { text: 'checklist' };
     });
+    setResponses([checklistJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput, controller.signal));
-    const types = events.map((e) => e.type);
-    expect(types).toContain('checklist');
-    expect(types).not.toContain('comparison');
-    expect(types).not.toContain('related');
+    expect(events).toHaveLength(0);
   });
 });
 
 // ---------------------------------------------------------------------------
-// generateStructuredBlocks — error handling (fire-and-forget per block)
+// generateStructuredBlocks — error handling (per-block log-and-skip)
 // ---------------------------------------------------------------------------
 describe('generateStructuredBlocks — error handling', () => {
-  it('logs error and continues when checklist classifier throws', async () => {
+  it('logs error and continues with related when the selector throws', async () => {
     generateTextMock.mockRejectedValueOnce(new Error('LLM down'));
-    setResponses(['no', 'no', '{}', '{}']);
+    setResponses([JSON.stringify({ type: 'related', items: ['q1', 'q2', 'q3'] })]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'checklist')).toBeUndefined();
+    expect(findByType(events, 'related')).toBeDefined();
     const { logger } = await import('@/lib/observability/logger');
     expect(logger.error).toHaveBeenCalledWith(
-      expect.stringContaining('[structured-blocks] checklist error:'),
+      expect.stringContaining('[structured-blocks] block selector error:'),
       expect.any(Error),
     );
   });
 
   it('logs error and continues when comparison generator throws', async () => {
-    setResponses(['no']);
+    setResponses(['comparison']);
     generateTextMock.mockRejectedValueOnce(new Error('comparison LLM error'));
-    setResponses(['no', '{}', '{}']);
+    setResponses([JSON.stringify({ type: 'related', items: ['q1', 'q2', 'q3'] })]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     const events = await collectEvents(generateStructuredBlocks(baseInput));
     expect(findByType(events, 'comparison')).toBeUndefined();
+    expect(findByType(events, 'related')).toBeDefined();
     const { logger } = await import('@/lib/observability/logger');
     expect(logger.error).toHaveBeenCalledWith(
       expect.stringContaining('[structured-blocks] comparison error:'),
@@ -323,14 +348,13 @@ describe('generateStructuredBlocks — error handling', () => {
 // ---------------------------------------------------------------------------
 describe('generateStructuredBlocks — input handling', () => {
   it('truncates topSources to 3 for prompt input', async () => {
-    // Checklist classifier says yes → generator is called with formatSources.
-    // The generator prompt (2nd call) includes the topSources formatted as
-    // "[1] orgLabel — title (year)" — only the first 3 should appear.
+    // Selector enables checklist → the generator call (2nd call) includes
+    // formatSources output. Only the first 3 sources should appear.
     const checklistJson = JSON.stringify({
       type: 'checklist',
       items: [{ id: 'c1', title: 'x', completed: false }],
     });
-    setResponses(['yes', checklistJson, 'no', 'no', '{}', '{}']);
+    setResponses(['checklist', checklistJson]);
     const { generateStructuredBlocks } = await import('@/lib/ai/structured-blocks');
     await collectEvents(
       generateStructuredBlocks({

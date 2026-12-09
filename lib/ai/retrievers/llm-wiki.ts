@@ -42,6 +42,14 @@ const MAX_BODY_CHARS = 4000;
 const MAX_DOCS = 3; // wiki는 종합 계층 — NAS(recall)보다 적은 문서 수로 균형
 const MIN_MATCH_SCORE = 0.2;
 
+// Index-only entry types (이슈 #554 실측 2026-11-19): 'source'-type catalog
+// entries point at wiki/sources/*.md bodies that are NOT published to the repo
+// — verified across the full git tree (49,994 blobs, wiki/sources = 0 files)
+// and at the consumption-contract SHA f1d939a. Ranking them only produced
+// top-3 fetch 404s that were silently dropped, starving EU MDR queries of the
+// concept bodies the pre-A안 keyword path used to surface (#553 regression).
+const INDEX_ONLY_TYPES = new Set(['source']);
+
 interface WikiEntry {
   path: string;
   type: string;
@@ -234,6 +242,48 @@ function scoreEntry(entry: WikiEntry, tokens: string[]): number {
   return hit / max; // 1.0 = every token hit the title/alias tier
 }
 
+/** Strip YAML frontmatter — it is metadata, not retrieval content. */
+function stripFrontmatter(body: string): string {
+  return body.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
+}
+
+/** Minimum body substance for a wiki hit to be worth a prompt slot — a
+ * near-empty guard only; pointer-list exclusion is structural (substantiveBody). */
+const MIN_BODY_CHARS = 80;
+
+/**
+ * Keep only substantive prose. The wiki's current published pages are
+ * provenance indexes — heading + "… Evidence" sections that list NAS file
+ * paths where the concept appears (이슈 #554 실측: pointer lists, not
+ * regulatory content). Feeding those outscored real documents while
+ * contributing nothing the model could cite, so evidence-pointer sections
+ * and staging comments are dropped; entries left without substance are
+ * skipped by the caller.
+ */
+function substantiveBody(body: string): string {
+  return stripFrontmatter(body)
+    .replace(/<!--[^>]*?-->/g, '')
+    .split(/(?=^#{1,3}\s)/m)
+    .filter((sec) => {
+      const heading = sec.split('\n')[0] ?? '';
+      return !/^#{1,3}\s.*Evidence\s*$/.test(heading);
+    })
+    .join('')
+    .trim();
+}
+
+// Paths already measured to publish pointer-only bodies (이슈 #554) — memoized
+// so subsequent retrievals skip their fetch entirely. Bounded; reset when the
+// catalog SHA moves (the daily wiki publish can add real bodies).
+const POINTER_ONLY_MEMO_CAP = 512;
+const pointerOnlyPaths = new Set<string>();
+let pointerOnlySha = '';
+
+function rememberPointerOnly(path: string): void {
+  if (pointerOnlyPaths.size >= POINTER_ONLY_MEMO_CAP) pointerOnlyPaths.clear();
+  pointerOnlyPaths.add(path);
+}
+
 /** Extract the best-matching section of the body (heading-split, token overlap). */
 function bestSection(body: string, tokens: string[]): string {
   const sections = body.split(/(?=^#{1,3}\s)/m);
@@ -288,6 +338,10 @@ async function vectorRank(query: string, limit: number): Promise<RankedEntry[] |
              1.0 - (embedding <=> ${lit}::vector) AS sim
       FROM llm_wiki_catalog_entries
       WHERE embedding IS NOT NULL
+        AND type NOT IN (${sql.join(
+          [...INDEX_ONLY_TYPES].map((t) => sql`${t}`),
+          sql`, `,
+        )})
       ORDER BY embedding <=> ${lit}::vector
       LIMIT ${limit}
     `)) as unknown;
@@ -345,44 +399,94 @@ export class LlmWikiRetriever implements IRetriever {
     if (!sourceId) return []; // proxy row not seeded — corpus inactive
 
     const cache = await getCatalog();
+    // Daily wiki publish can add real bodies — drop pointer-only memo on SHA move.
+    if (cache && cache.sha !== pointerOnlySha) {
+      pointerOnlyPaths.clear();
+      pointerOnlySha = cache.sha;
+    }
     if (!cache || cache.entries.length === 0) return [];
 
     const tokens = tokenize(query);
-    // A-plan first (이슈 552): vector search over the indexed snapshot; fall back
-    // to B-plan keyword scoring when the table is empty or embedding fails.
+    // A-plan first (이슈 552): vector search over the indexed snapshot. B-plan
+    // keyword scoring runs as the fallback tier — used when the table is empty
+    // or embedding fails, AND to top up when vector-ranked bodies 404 (이슈
+    // #554: index-only entries or a stale snapshot must not silently zero the
+    // corpus the way the pre-fix code did).
     const vector = await vectorRank(query, MAX_DOCS * 2);
-    const ranked =
-      vector !== null && vector.length > 0
-        ? vector.slice(0, MAX_DOCS)
-        : cache.entries
-            .map((e) => ({ e, s: scoreEntry(e, tokens) }))
-            .filter((r) => r.s >= MIN_MATCH_SCORE)
-            .sort((a, b) => b.s - a.s)
-            .slice(0, MAX_DOCS);
+    const bplan = cache.entries
+      .filter((e) => !INDEX_ONLY_TYPES.has(e.type))
+      .map((e) => ({ e, s: scoreEntry(e, tokens) }))
+      .filter((r) => r.s >= MIN_MATCH_SCORE)
+      .sort((a, b) => b.s - a.s);
+
+    // Vector candidates first, then B-plan top-up (bounded — enough fallbacks
+    // to survive 404s, not the whole ranked list), deduped by path.
+    const seen = new Set<string>();
+    const candidates: RankedEntry[] = [];
+    for (const r of vector ?? []) {
+      if (!seen.has(r.e.path)) {
+        seen.add(r.e.path);
+        candidates.push(r);
+      }
+    }
+    for (const r of bplan) {
+      if (candidates.length >= (vector?.length ?? 0) + MAX_DOCS * 4) break;
+      if (!seen.has(r.e.path)) {
+        seen.add(r.e.path);
+        candidates.push(r);
+      }
+    }
+
+    // 이슈 #554: fetch bodies for a bounded window of candidates IN PARALLEL.
+    // Sequential fetches against the NAS Gitea (2-8s each, up to 18 candidates)
+    // made this retriever the search-stage bottleneck (measured 28~71s alone)
+    // even though every pointer-only body is then discarded. The window is
+    // large enough to survive 404s/pointer-pages, small enough to bound load.
+    const FETCH_WINDOW = 8;
+    const window = candidates
+      .filter(({ e }) => !pointerOnlyPaths.has(e.path))
+      .slice(0, FETCH_WINDOW);
+    const bodies = await Promise.allSettled(
+      window.map(async ({ e }) => ({ path: e.path, body: await fetchFile(e.path, cache.sha) })),
+    );
+    const bodyByPath = new Map<string, string>();
+    for (const settled of bodies) {
+      if (settled.status === 'fulfilled') bodyByPath.set(settled.value.path, settled.value.body);
+    }
 
     const results: RetrievalResult[] = [];
-    for (const { e, s } of ranked) {
-      try {
-        const body = await fetchFile(e.path, cache.sha);
-        results.push({
-          id: `wiki-${cache.sha.slice(0, 8)}-${createHash('sha1').update(e.path).digest('hex').slice(0, 10)}`,
-          content: bestSection(body, tokens),
-          score: Math.min(0.9, s), // 종합 계층 상한 — 원문(NAS)이 항상 우위
-          sourceId,
-          metadata: {
-            orgLabel: WIKI_ORG_LABEL,
-            title: e.title ?? e.path,
-            year: e.updated ? Number(e.updated.slice(0, 4)) || null : null,
-            type: 'Internal',
-            url: null,
-            wikiPath: e.path,
-            wikiType: e.type,
-            sourcePath: extractSourcePointer(body, e), // 출처 포인터 (진실원 = 원 문서)
-          },
-        });
-      } catch {
-        // one unreachable body must not drop the other wiki results
+    for (const { e, s } of candidates) {
+      if (results.length >= MAX_DOCS) break;
+      if (pointerOnlyPaths.has(e.path)) continue;
+      const body = bodyByPath.get(e.path);
+      if (body === undefined) continue; // outside the window or fetch failed
+      // 이슈 #554: skip entries whose body is only frontmatter/evidence
+      // pointers (see substantiveBody) — they crowd out real documents
+      // without contributing citable content. The length guard applies to
+      // the WHOLE substantive body; bestSection may legitimately extract a
+      // short best-matching section from a substantive page.
+      const whole = substantiveBody(body);
+      if (whole.length < MIN_BODY_CHARS) {
+        rememberPointerOnly(e.path);
+        continue;
       }
+      const content = bestSection(whole, tokens);
+      results.push({
+        id: `wiki-${cache.sha.slice(0, 8)}-${createHash('sha1').update(e.path).digest('hex').slice(0, 10)}`,
+        content,
+        score: Math.min(0.9, s), // 종합 계층 상한 — 원문(NAS)이 항상 우위
+        sourceId,
+        metadata: {
+          orgLabel: WIKI_ORG_LABEL,
+          title: e.title ?? e.path,
+          year: e.updated ? Number(e.updated.slice(0, 4)) || null : null,
+          type: 'Internal',
+          url: null,
+          wikiPath: e.path,
+          wikiType: e.type,
+          sourcePath: extractSourcePointer(body, e), // 출처 포인터 (진실원 = 원 문서)
+        },
+      });
     }
     return results;
   }
